@@ -37,12 +37,15 @@ import org.apache.flink.table.expressions.ApiExpressionUtils;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.Expression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
+import org.apache.flink.table.expressions.NestedFieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.UnresolvedCallExpression;
 import org.apache.flink.table.expressions.UnresolvedReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.expressions.utils.ApiExpressionDefaultVisitor;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
+import org.apache.flink.table.functions.FunctionDefinition;
+import org.apache.flink.table.types.DataType;
 import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.BoundLiteralPredicate;
 import org.apache.iceberg.expressions.Not;
@@ -248,6 +251,81 @@ public class TestFlinkFilters {
   }
 
   @Test
+  public void testNestedFieldEquals() {
+    ResolvedExpression field = nestedField("v", DataTypes.STRING());
+    ResolvedExpression literal = ApiExpressionUtils.valueLiteral("alpha");
+    UnboundPredicate<String> expected =
+        org.apache.iceberg.expressions.Expressions.equal("meta.v", "alpha");
+
+    Optional<org.apache.iceberg.expressions.Expression> actual =
+        FlinkFilters.convert(call(BuiltInFunctionDefinitions.EQUALS, field, literal));
+    assertThat(actual).isPresent();
+    assertPredicatesMatch(expected, actual.get());
+
+    Optional<org.apache.iceberg.expressions.Expression> actualReversed =
+        FlinkFilters.convert(call(BuiltInFunctionDefinitions.EQUALS, literal, field));
+    assertThat(actualReversed).isPresent();
+    assertPredicatesMatch(expected, actualReversed.get());
+
+    Optional<org.apache.iceberg.expressions.Expression> actualLike =
+        FlinkFilters.convert(
+            call(BuiltInFunctionDefinitions.LIKE, field, ApiExpressionUtils.valueLiteral("al%")));
+    assertThat(actualLike).isPresent();
+    assertPredicatesMatch(
+        org.apache.iceberg.expressions.Expressions.startsWith("meta.v", "al"), actualLike.get());
+
+    assertThat(
+            FlinkFilters.convert(
+                call(
+                    BuiltInFunctionDefinitions.LIKE,
+                    field,
+                    ApiExpressionUtils.valueLiteral("al_a%"))))
+        .isEmpty();
+  }
+
+  @Test
+  public void testNestedFieldNullCheckNotConverted() {
+    ResolvedExpression field = nestedField("v", DataTypes.STRING());
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.IS_NULL, field))).isEmpty();
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.IS_NOT_NULL, field))).isEmpty();
+  }
+
+  @Test
+  public void testNestedFieldComparisonTypes() {
+    FunctionDefinition eq = BuiltInFunctionDefinitions.EQUALS;
+    FunctionDefinition gt = BuiltInFunctionDefinitions.GREATER_THAN;
+    assertThat(nestedComparison(eq, DataTypes.STRING(), "a")).isPresent();
+    assertThat(nestedComparison(BuiltInFunctionDefinitions.NOT_EQUALS, DataTypes.STRING(), "a"))
+        .isPresent();
+    assertThat(nestedComparison(gt, DataTypes.INT(), 1)).isPresent();
+    assertThat(nestedComparison(gt, DataTypes.INT(), 1L)).isPresent();
+    assertThat(nestedComparison(gt, DataTypes.BIGINT(), 1)).isPresent();
+
+    assertThat(nestedComparison(gt, DataTypes.STRING(), "a")).isEmpty();
+    assertThat(nestedComparison(eq, DataTypes.STRING(), 1)).isEmpty();
+    assertThat(nestedComparison(eq, DataTypes.INT(), "1")).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.INT(), (short) 1)).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.BIGINT(), new BigDecimal("1.5"))).isEmpty();
+    assertThat(nestedComparison(eq, DataTypes.DATE(), LocalDate.of(2020, 1, 1))).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.SMALLINT(), 1)).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.DOUBLE(), 1)).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.DECIMAL(10, 2), 1)).isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.TIMESTAMP(6), LocalDateTime.of(2020, 1, 1, 0, 0)))
+        .isEmpty();
+    assertThat(nestedComparison(gt, DataTypes.TIME(), LocalTime.of(0, 0, 1))).isEmpty();
+    assertThat(nestedComparison(eq, DataTypes.BYTES(), new byte[] {1})).isEmpty();
+    assertThat(nestedComparison(eq, DataTypes.BOOLEAN(), true)).isEmpty();
+
+    FunctionDefinition lt = BuiltInFunctionDefinitions.LESS_THAN;
+    ResolvedExpression decimal = ApiExpressionUtils.valueLiteral(new BigDecimal("1.5"));
+    assertThat(FlinkFilters.convert(call(lt, decimal, nestedField("x", DataTypes.BIGINT()))))
+        .isEmpty();
+    ResolvedExpression string = ApiExpressionUtils.valueLiteral("a");
+    assertThat(FlinkFilters.convert(call(lt, string, nestedField("x", DataTypes.STRING()))))
+        .isEmpty();
+  }
+
+  @Test
   public void testIsNull() {
     Expression expr = resolve(Expressions.$("field1").isNull());
     Optional<org.apache.iceberg.expressions.Expression> actual = FlinkFilters.convert(expr);
@@ -403,6 +481,21 @@ public class TestFlinkFilters {
 
     BoundLiteralPredicate<T> predicate = (BoundLiteralPredicate<T>) expression1;
     assertThat(predicate.test(icebergLiteral)).isTrue();
+  }
+
+  private static NestedFieldReferenceExpression nestedField(String name, DataType type) {
+    return new NestedFieldReferenceExpression(new String[] {"meta", name}, new int[] {0, 0}, type);
+  }
+
+  private static Optional<org.apache.iceberg.expressions.Expression> nestedComparison(
+      FunctionDefinition function, DataType fieldType, Object literal) {
+    return FlinkFilters.convert(
+        call(function, nestedField("x", fieldType), ApiExpressionUtils.valueLiteral(literal)));
+  }
+
+  private static CallExpression call(FunctionDefinition function, ResolvedExpression... args) {
+    return new CallExpression(
+        false, null, function, ImmutableList.copyOf(args), DataTypes.BOOLEAN());
   }
 
   private static Expression resolve(Expression originalExpression) {

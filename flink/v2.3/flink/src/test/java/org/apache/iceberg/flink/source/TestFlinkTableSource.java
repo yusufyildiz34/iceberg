@@ -21,10 +21,24 @@ package org.apache.iceberg.flink.source;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.SqlParserException;
+import org.apache.flink.table.catalog.Column;
+import org.apache.flink.table.catalog.ResolvedSchema;
+import org.apache.flink.table.expressions.ApiExpressionUtils;
+import org.apache.flink.table.expressions.CallExpression;
+import org.apache.flink.table.expressions.NestedFieldReferenceExpression;
+import org.apache.flink.table.expressions.ResolvedExpression;
+import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
+import org.apache.flink.table.types.DataType;
 import org.apache.flink.types.Row;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.junit.jupiter.api.Test;
 
@@ -540,6 +554,80 @@ public class TestFlinkTableSource extends TableSourceTestBase {
     assertThat(lastScanEvent.filter())
         .as("Should not push down a filter")
         .isEqualTo(Expressions.alwaysTrue());
+  }
+
+  @Test
+  public void testFilterPushDownNestedField() {
+    sql("CREATE TABLE nested_table (id INT, meta ROW<k INT NOT NULL, v STRING>)");
+    try {
+      sql(
+          "INSERT INTO nested_table VALUES (1, ROW(1, 'alpha')), (2, ROW(2, 'beta')), "
+              + "(3, CAST(NULL AS ROW<k INT NOT NULL, v STRING>))");
+
+      assertNestedFilterPushDown("meta.v = 'alpha'", "ref(name=\"meta.v\") == \"alpha\"", 1);
+      assertNestedFilterPushDown(
+          "NOT (meta.v = 'alpha') OR id = 3",
+          "(ref(name=\"meta.v\") != \"alpha\" or ref(name=\"id\") == 3)",
+          2,
+          3);
+      assertNestedFilterPushDown(
+          "meta.v LIKE 'al%'", "ref(name=\"meta.v\") startsWith \"\"al\"\"", 1);
+      assertNestedFilterPushDown("meta.k > 1", "ref(name=\"meta.k\") > 1", 2);
+    } finally {
+      sql("DROP TABLE IF EXISTS nested_table");
+    }
+  }
+
+  private void assertNestedFilterPushDown(String where, String expectedFilter, Integer... ids) {
+    List<Row> expected = Arrays.stream(ids).map(Row::of).collect(Collectors.toList());
+    assertThat(sql("SELECT id FROM nested_table WHERE %s", where))
+        .containsExactlyInAnyOrderElementsOf(expected);
+    assertThat(lastScanEvent.filter()).asString().isEqualTo(expectedFilter);
+  }
+
+  @Test
+  public void testTruncatedNestedFieldNotAccepted() {
+    DataType arrayType = DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD("y", DataTypes.INT())));
+    ResolvedSchema schema =
+        ResolvedSchema.of(Column.physical("r", DataTypes.ROW(DataTypes.FIELD("arr", arrayType))));
+    IcebergTableSource source =
+        new IcebergTableSource(null, schema, ImmutableMap.of(), new Configuration());
+    // r.arr[1].y = 1 as the planner passes it (FLINK-41524)
+    ResolvedExpression filter =
+        new CallExpression(
+            false,
+            null,
+            BuiltInFunctionDefinitions.EQUALS,
+            ImmutableList.of(
+                new NestedFieldReferenceExpression(
+                    new String[] {"r", "arr"}, new int[] {0, 0}, DataTypes.INT()),
+                ApiExpressionUtils.valueLiteral(1)),
+            DataTypes.BOOLEAN());
+
+    assertThat(source.applyFilters(ImmutableList.of(filter)).getAcceptedFilters()).isEmpty();
+  }
+
+  @Test
+  public void testNestedFieldAcceptedWithDifferentNullability() {
+    ResolvedSchema schema =
+        ResolvedSchema.of(
+            Column.physical(
+                "meta", DataTypes.ROW(DataTypes.FIELD("k", DataTypes.INT().notNull()))));
+    IcebergTableSource source =
+        new IcebergTableSource(null, schema, ImmutableMap.of(), new Configuration());
+    ResolvedExpression filter =
+        new CallExpression(
+            false,
+            null,
+            BuiltInFunctionDefinitions.EQUALS,
+            ImmutableList.of(
+                new NestedFieldReferenceExpression(
+                    new String[] {"meta", "k"}, new int[] {0, 0}, DataTypes.INT()),
+                ApiExpressionUtils.valueLiteral(1)),
+            DataTypes.BOOLEAN());
+
+    assertThat(source.applyFilters(ImmutableList.of(filter)).getAcceptedFilters())
+        .containsExactly(filter);
   }
 
   @Test

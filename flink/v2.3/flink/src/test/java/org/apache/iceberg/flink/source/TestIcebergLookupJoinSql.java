@@ -18,6 +18,7 @@
  */
 package org.apache.iceberg.flink.source;
 
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -109,6 +110,41 @@ class TestIcebergLookupJoinSql extends TestSqlBase {
             Row.of(2L, 2L, null, null),
             Row.of(3L, 3L, "carol", "beijing"),
             Row.of(4L, 4L, null, null));
+  }
+
+  @Test
+  void lookupJoinWithNestedFieldFilter() throws Exception {
+    Types.StructType metaType = Types.StructType.of(optional(4, "city", Types.StringType.get()));
+    Schema schema =
+        new Schema(required(1, "user_id", Types.LongType.get()), optional(2, "meta", metaType));
+    Table dimTable = CATALOG_EXTENSION.catalog().createTable(TestFixtures.TABLE_IDENTIFIER, schema);
+    GenericAppenderHelper helper =
+        new GenericAppenderHelper(dimTable, FileFormat.PARQUET, temporaryFolder);
+    Record nullMeta = GenericRecord.create(schema);
+    nullMeta.setField("user_id", 3L);
+    helper.appendToTable(
+        helper.writeFile(Lists.newArrayList(nestedDimRecord(schema, 1L, "beijing"), nullMeta)));
+    DataFile shanghaiFile =
+        helper.writeFile(Lists.newArrayList(nestedDimRecord(schema, 2L, "shanghai")));
+    helper.appendToTable(shanghaiFile);
+
+    // The nested filter must be pushed to the dimension table scan, which skips this file by its
+    // column stats. Otherwise loading the cache fails on the missing file.
+    dimTable.io().deleteFile(shanghaiFile.location());
+
+    TableEnvironment streamEnv = getStreamingTableEnv();
+    createOrdersTable(streamEnv, "orders_with_nested_filter", 3);
+
+    String joinSql =
+        lookupJoinSql(
+            "o.order_id, o.user_id, u.meta.city",
+            "orders_with_nested_filter",
+            null,
+            "u.meta.city = 'beijing'");
+
+    assertThat(SqlHelpers.sql(streamEnv, joinSql))
+        .containsExactlyInAnyOrder(
+            Row.of(1L, 1L, "beijing"), Row.of(2L, 2L, null), Row.of(3L, 3L, null));
   }
 
   @Test
@@ -435,6 +471,15 @@ class TestIcebergLookupJoinSql extends TestSqlBase {
         numberOfRows,
         numberOfRows,
         numberOfRows);
+  }
+
+  private static Record nestedDimRecord(Schema schema, long userId, String city) {
+    Record meta = GenericRecord.create(schema.findType("meta").asStructType());
+    meta.setField("city", city);
+    Record record = GenericRecord.create(schema);
+    record.setField("user_id", userId);
+    record.setField("meta", meta);
+    return record;
   }
 
   private static Record dimRecord(long userId, String name, String city) {

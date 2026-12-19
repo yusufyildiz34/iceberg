@@ -30,10 +30,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
+import org.apache.flink.table.expressions.NestedFieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.functions.FunctionDefinition;
+import org.apache.flink.table.types.logical.LogicalType;
+import org.apache.flink.table.types.logical.LogicalTypeFamily;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
@@ -168,11 +172,11 @@ public class FlinkFilters {
       return Optional.empty();
     }
 
-    org.apache.flink.table.expressions.Expression left = args.get(0);
-    org.apache.flink.table.expressions.Expression right = args.get(1);
+    ResolvedExpression left = args.get(0);
+    ResolvedExpression right = args.get(1);
+    Optional<String> name = fieldName(left);
 
-    if (left instanceof FieldReferenceExpression && right instanceof ValueLiteralExpression) {
-      String name = ((FieldReferenceExpression) left).getName();
+    if (name.isPresent() && right instanceof ValueLiteralExpression) {
       return convertLiteral((ValueLiteralExpression) right)
           .flatMap(
               lit -> {
@@ -182,7 +186,7 @@ public class FlinkFilters {
                   // exclude special char of LIKE
                   // '_' is the wildcard of the SQL LIKE
                   if (!pattern.contains("_") && matcher.matches()) {
-                    return Optional.of(Expressions.startsWith(name, matcher.group(1)));
+                    return Optional.of(Expressions.startsWith(name.get(), matcher.group(1)));
                   }
                 }
 
@@ -243,22 +247,54 @@ public class FlinkFilters {
       return Optional.empty();
     }
 
-    org.apache.flink.table.expressions.Expression left = args.get(0);
-    org.apache.flink.table.expressions.Expression right = args.get(1);
+    ResolvedExpression left = args.get(0);
+    ResolvedExpression right = args.get(1);
+    Optional<String> leftName = fieldName(left);
+    Optional<String> rightName = fieldName(right);
+    Operation op = FILTERS.get(call.getFunctionDefinition());
 
-    if (left instanceof FieldReferenceExpression && right instanceof ValueLiteralExpression) {
-      String name = ((FieldReferenceExpression) left).getName();
+    if (leftName.isPresent()
+        && right instanceof ValueLiteralExpression
+        && nestedComparisonSupported(op, left, (ValueLiteralExpression) right)) {
       Optional<Object> lit = convertLiteral((ValueLiteralExpression) right);
       if (lit.isPresent()) {
-        return Optional.of(convertLR.apply(name, lit.get()));
+        return Optional.of(convertLR.apply(leftName.get(), lit.get()));
       }
     } else if (left instanceof ValueLiteralExpression
-        && right instanceof FieldReferenceExpression) {
+        && rightName.isPresent()
+        && nestedComparisonSupported(op, right, (ValueLiteralExpression) left)) {
       Optional<Object> lit = convertLiteral((ValueLiteralExpression) left);
-      String name = ((FieldReferenceExpression) right).getName();
       if (lit.isPresent()) {
-        return Optional.of(convertRL.apply(name, lit.get()));
+        return Optional.of(convertRL.apply(rightName.get(), lit.get()));
       }
+    }
+
+    return Optional.empty();
+  }
+
+  private static boolean nestedComparisonSupported(
+      Operation op, ResolvedExpression field, ValueLiteralExpression literal) {
+    if (!(field instanceof NestedFieldReferenceExpression)) {
+      return true;
+    }
+
+    LogicalType literalType = literal.getOutputDataType().getLogicalType();
+    return switch (field.getOutputDataType().getLogicalType().getTypeRoot()) {
+      case VARCHAR ->
+          (op == Operation.EQ || op == Operation.NOT_EQ)
+              && literalType.is(LogicalTypeFamily.CHARACTER_STRING);
+      case INTEGER, BIGINT ->
+          literalType.is(LogicalTypeRoot.INTEGER) || literalType.is(LogicalTypeRoot.BIGINT);
+      default -> false;
+    };
+  }
+
+  private static Optional<String> fieldName(ResolvedExpression expression) {
+    if (expression instanceof FieldReferenceExpression) {
+      return Optional.of(((FieldReferenceExpression) expression).getName());
+    } else if (expression instanceof NestedFieldReferenceExpression) {
+      String[] fieldNames = ((NestedFieldReferenceExpression) expression).getFieldNames();
+      return Optional.of(String.join(".", fieldNames));
     }
 
     return Optional.empty();

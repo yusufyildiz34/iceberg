@@ -44,11 +44,13 @@ import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 import org.apache.flink.table.connector.source.lookup.LookupOptions;
 import org.apache.flink.table.connector.source.lookup.cache.trigger.CacheReloadTrigger;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.expressions.NestedFieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.legacy.api.TableSchema;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.flink.FlinkConfParser;
@@ -184,7 +186,10 @@ public class IcebergTableSource
     List<Expression> expressions = Lists.newArrayList();
 
     for (ResolvedExpression resolvedExpression : flinkFilters) {
-      Optional<Expression> icebergExpression = FlinkFilters.convert(resolvedExpression);
+      Optional<Expression> icebergExpression =
+          nestedFieldsResolve(resolvedExpression)
+              ? FlinkFilters.convert(resolvedExpression)
+              : Optional.empty();
       if (icebergExpression.isPresent()) {
         expressions.add(icebergExpression.get());
         acceptedFilters.add(resolvedExpression);
@@ -314,5 +319,35 @@ public class IcebergTableSource
             eagerLoad,
             reloadTrigger);
     return LookupFunctionProvider.of(lookupFn);
+  }
+
+  private boolean nestedFieldsResolve(ResolvedExpression expression) {
+    if (expression instanceof NestedFieldReferenceExpression) {
+      NestedFieldReferenceExpression reference = (NestedFieldReferenceExpression) expression;
+      String[] names = reference.getFieldNames();
+      Optional<Column> column = schema.getColumn(names[0]);
+      if (column.isEmpty()) {
+        return false;
+      }
+
+      LogicalType type = column.get().getDataType().getLogicalType();
+      for (int i = 1; i < names.length; i++) {
+        if (!(type instanceof RowType)) {
+          return false;
+        }
+
+        RowType rowType = (RowType) type;
+        int index = rowType.getFieldIndex(names[i]);
+        if (index < 0) {
+          return false;
+        }
+
+        type = rowType.getTypeAt(index);
+      }
+
+      return type.copy(true).equals(reference.getOutputDataType().getLogicalType().copy(true));
+    }
+
+    return expression.getResolvedChildren().stream().allMatch(this::nestedFieldsResolve);
   }
 }
