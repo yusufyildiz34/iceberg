@@ -78,6 +78,11 @@ public class FlinkFilters {
    */
   public static Optional<Expression> convert(
       org.apache.flink.table.expressions.Expression flinkExpression) {
+    return convert(flinkExpression, true);
+  }
+
+  private static Optional<Expression> convert(
+      org.apache.flink.table.expressions.Expression flinkExpression, boolean nestedLikeAllowed) {
     if (!(flinkExpression instanceof CallExpression)) {
       return Optional.empty();
     }
@@ -134,17 +139,17 @@ public class FlinkFilters {
 
         case NOT:
           return onlyChildAs(call, CallExpression.class)
-              .flatMap(FlinkFilters::convert)
+              .flatMap(child -> convert(child, false))
               .map(Expressions::not);
 
         case AND:
-          return convertLogicExpression(Expressions::and, call);
+          return convertLogicExpression(Expressions::and, call, nestedLikeAllowed);
 
         case OR:
-          return convertLogicExpression(Expressions::or, call);
+          return convertLogicExpression(Expressions::or, call, false);
 
         case STARTS_WITH:
-          return convertLike(call);
+          return convertLike(call, nestedLikeAllowed);
       }
     }
 
@@ -166,7 +171,7 @@ public class FlinkFilters {
     return Optional.of(expectedChildClass.cast(child));
   }
 
-  private static Optional<Expression> convertLike(CallExpression call) {
+  private static Optional<Expression> convertLike(CallExpression call, boolean nestedLikeAllowed) {
     List<ResolvedExpression> args = call.getResolvedChildren();
     if (args.size() != 2) {
       return Optional.empty();
@@ -175,6 +180,7 @@ public class FlinkFilters {
     ResolvedExpression left = args.get(0);
     ResolvedExpression right = args.get(1);
     Optional<String> name = fieldName(left);
+    boolean nested = left instanceof NestedFieldReferenceExpression;
 
     if (name.isPresent() && right instanceof ValueLiteralExpression) {
       return convertLiteral((ValueLiteralExpression) right)
@@ -185,7 +191,11 @@ public class FlinkFilters {
                   Matcher matcher = STARTS_WITH_PATTERN.matcher(pattern);
                   // exclude special char of LIKE
                   // '_' is the wildcard of the SQL LIKE
-                  if (!pattern.contains("_") && matcher.matches()) {
+                  // nested LIKE is kept out of NOT and OR (#18412) and out of prefixes whose
+                  // UTF-16 length differs from their code point count (#18922)
+                  if (!pattern.contains("_")
+                      && matcher.matches()
+                      && (!nested || (nestedLikeAllowed && isBmpOnly(matcher.group(1))))) {
                     return Optional.of(Expressions.startsWith(name.get(), matcher.group(1)));
                   }
                 }
@@ -198,14 +208,16 @@ public class FlinkFilters {
   }
 
   private static Optional<Expression> convertLogicExpression(
-      BiFunction<Expression, Expression, Expression> function, CallExpression call) {
+      BiFunction<Expression, Expression, Expression> function,
+      CallExpression call,
+      boolean nestedLikeAllowed) {
     List<ResolvedExpression> args = call.getResolvedChildren();
     if (args == null || args.size() != 2) {
       return Optional.empty();
     }
 
-    Optional<Expression> left = convert(args.get(0));
-    Optional<Expression> right = convert(args.get(1));
+    Optional<Expression> left = convert(args.get(0), nestedLikeAllowed);
+    Optional<Expression> right = convert(args.get(1), nestedLikeAllowed);
     if (left.isPresent() && right.isPresent()) {
       return Optional.of(function.apply(left.get(), right.get()));
     }
@@ -287,6 +299,10 @@ public class FlinkFilters {
           literalType.is(LogicalTypeRoot.INTEGER) || literalType.is(LogicalTypeRoot.BIGINT);
       default -> false;
     };
+  }
+
+  private static boolean isBmpOnly(String value) {
+    return value.codePointCount(0, value.length()) == value.length();
   }
 
   private static Optional<String> fieldName(ResolvedExpression expression) {

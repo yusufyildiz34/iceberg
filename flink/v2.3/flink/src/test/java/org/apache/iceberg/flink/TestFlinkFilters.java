@@ -284,6 +284,41 @@ public class TestFlinkFilters {
   }
 
   @Test
+  public void testNestedFieldLikeWithSupplementaryCharNotConverted() {
+    ResolvedExpression prefix = ApiExpressionUtils.valueLiteral(Character.toString(0x1F600) + "%");
+    ResolvedExpression nested = nestedField("v", DataTypes.STRING());
+    ResolvedExpression top = new FieldReferenceExpression("v", DataTypes.STRING(), 0, 0);
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.LIKE, nested, prefix)))
+        .isEmpty();
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.LIKE, top, prefix)))
+        .isPresent();
+  }
+
+  @Test
+  public void testNestedFieldLikeNotConvertedUnderNotOrOr() {
+    ResolvedExpression like =
+        call(
+            BuiltInFunctionDefinitions.LIKE,
+            nestedField("v", DataTypes.STRING()),
+            ApiExpressionUtils.valueLiteral("al%"));
+    ResolvedExpression other =
+        call(
+            BuiltInFunctionDefinitions.EQUALS,
+            nestedField("k", DataTypes.INT()),
+            ApiExpressionUtils.valueLiteral(1));
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.AND, other, like))).isPresent();
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.NOT, like))).isEmpty();
+    assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.OR, other, like))).isEmpty();
+    assertThat(
+            FlinkFilters.convert(
+                call(
+                    BuiltInFunctionDefinitions.OR,
+                    other,
+                    call(BuiltInFunctionDefinitions.AND, other, like))))
+        .isEmpty();
+  }
+
+  @Test
   public void testNestedFieldNullCheckNotConverted() {
     ResolvedExpression field = nestedField("v", DataTypes.STRING());
     assertThat(FlinkFilters.convert(call(BuiltInFunctionDefinitions.IS_NULL, field))).isEmpty();

@@ -36,7 +36,9 @@ import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.types.Row;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.flink.FlinkCatalog;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
@@ -573,6 +575,27 @@ public class TestFlinkTableSource extends TableSourceTestBase {
       assertNestedFilterPushDown(
           "meta.v LIKE 'al%'", "ref(name=\"meta.v\") startsWith \"\"al\"\"", 1);
       assertNestedFilterPushDown("meta.k > 1", "ref(name=\"meta.k\") > 1", 2);
+    } finally {
+      sql("DROP TABLE IF EXISTS nested_table");
+    }
+  }
+
+  @Test
+  public void testNestedLikeUnderNotOrOrOnTruncatePartition() {
+    sql("CREATE TABLE nested_table (id INT, meta ROW<k INT NOT NULL, v STRING>)");
+    try {
+      ((FlinkCatalog) getTableEnv().getCatalog(CATALOG_NAME).get())
+          .catalog()
+          .loadTable(TableIdentifier.of(DATABASE_NAME, "nested_table"))
+          .updateSpec()
+          .addField(Expressions.truncate("meta.v", 2))
+          .commit();
+      sql(
+          "INSERT INTO nested_table VALUES (1, ROW(1, 'alpha')), (2, ROW(2, 'beta')), "
+              + "(3, CAST(NULL AS ROW<k INT NOT NULL, v STRING>))");
+
+      assertNestedFilterPushDown("NOT (meta.v LIKE 'a%')", "true", 2);
+      assertNestedFilterPushDown("meta.v <> 'x' OR meta.v LIKE 'a%'", "true", 1, 2);
     } finally {
       sql("DROP TABLE IF EXISTS nested_table");
     }
